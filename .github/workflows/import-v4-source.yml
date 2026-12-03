@@ -1,3 +1,4 @@
+
 name: Import SOCIAL UPLOAD PRO v4 source ZIP
 
 on:
@@ -10,7 +11,7 @@ on:
         default: "SOCIAL_UPLOAD_PRO_v4.0.0-alpha_GITHUB_IMPORT.zip"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: import-social-upload-pro-v4-source
@@ -19,10 +20,28 @@ concurrency:
 jobs:
   import-source:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+
     steps:
-      - name: Checkout repository
+      - name: Verify import token is configured
+        shell: bash
+        env:
+          IMPORT_TOKEN: ${{ secrets.V4_IMPORT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${IMPORT_TOKEN:-}" ]]; then
+            echo "::error::Repository secret V4_IMPORT_TOKEN is missing."
+            exit 1
+          fi
+          echo "V4_IMPORT_TOKEN is configured."
+
+      - name: Checkout repository using the fine-grained token
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.V4_IMPORT_TOKEN }}
+          persist-credentials: true
+          fetch-depth: 0
+          clean: true
 
       - name: Validate source archive
         shell: bash
@@ -30,14 +49,20 @@ jobs:
           ARCHIVE_NAME: ${{ inputs.archive_name }}
         run: |
           set -euo pipefail
-          if [[ "$ARCHIVE_NAME" != "SOCIAL_UPLOAD_PRO_v4.0.0-alpha_GITHUB_IMPORT.zip" ]]; then
-            echo "::error::Unexpected archive name. Upload the supplied v4 GitHub Import ZIP to the repository root."
+          EXPECTED_ARCHIVE="SOCIAL_UPLOAD_PRO_v4.0.0-alpha_GITHUB_IMPORT.zip"
+          if [[ "$ARCHIVE_NAME" != "$EXPECTED_ARCHIVE" ]]; then
+            echo "::error::Unexpected archive name. Expected: $EXPECTED_ARCHIVE"
             exit 1
           fi
-          test -s "$ARCHIVE_NAME" || { echo "::error::Source ZIP not found in repository root."; exit 1; }
+          if [[ ! -s "$ARCHIVE_NAME" ]]; then
+            echo "::error::Source ZIP was not found in the repository root."
+            exit 1
+          fi
+
           python3 - <<'PY'
-          import os, stat, sys, zipfile
+          import os, stat, zipfile
           from pathlib import PurePosixPath
+
           archive = os.environ["ARCHIVE_NAME"]
           required = {
               ".github/workflows/android-v4.yml",
@@ -48,47 +73,45 @@ jobs:
               "puzzle-automation/package.json",
               "puzzle-automation/cloudflare/wrangler.toml",
           }
+
           with zipfile.ZipFile(archive) as z:
-              names = set()
+              members = set()
               for info in z.infolist():
-                  p = PurePosixPath(info.filename)
-                  if p.is_absolute() or ".." in p.parts or "\\" in info.filename:
-                      raise SystemExit(f"Unsafe ZIP path: {info.filename}")
-                  mode = info.external_attr >> 16
-                  if stat.S_ISLNK(mode):
-                      raise SystemExit(f"Symbolic links are not allowed: {info.filename}")
+                  name = info.filename
+                  path = PurePosixPath(name)
+                  if path.is_absolute() or ".." in path.parts or "\\" in name:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      raise SystemExit(f"Symbolic links are not allowed: {name}")
                   if not info.is_dir():
-                      names.add(info.filename)
-              missing = sorted(required - names)
-              if missing:
-                  raise SystemExit("ZIP is missing required project files: " + ", ".join(missing))
+                      members.add(name.rstrip("/"))
+
+          prefixes = [""]
+          prefixes.extend(sorted({
+              PurePosixPath(name).parts[0] + "/"
+              for name in members
+              if len(PurePosixPath(name).parts) > 1
+          }))
+          valid = [prefix for prefix in prefixes
+                   if all(prefix + item in members for item in required)]
+          if not valid:
+              missing = sorted(item for item in required if item not in members)
+              raise SystemExit("ZIP is missing required files at root: " + ", ".join(missing))
           print("Source ZIP structure validated.")
           PY
 
-      - name: Extract source into repository root
+      - name: Safely extract and merge source into repository root
         shell: bash
         env:
           ARCHIVE_NAME: ${{ inputs.archive_name }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, stat, zipfile
+          import os, shutil, stat, zipfile
           from pathlib import Path, PurePosixPath
+
           archive = Path(os.environ["ARCHIVE_NAME"])
           destination = Path(".v4-import-tmp")
-          if destination.exists():
-              import shutil
-              shutil.rmtree(destination)
-          destination.mkdir()
-          with zipfile.ZipFile(archive) as z:
-              for info in z.infolist():
-                  p = PurePosixPath(info.filename)
-                  if p.is_absolute() or ".." in p.parts or "\\" in info.filename:
-                      raise SystemExit(f"Unsafe ZIP path: {info.filename}")
-                  mode = info.external_attr >> 16
-                  if stat.S_ISLNK(mode):
-                      raise SystemExit(f"Symbolic links are not allowed: {info.filename}")
-              z.extractall(destination)
           required = [
               ".github/workflows/android-v4.yml",
               ".github/workflows/daily-puzzle.yml",
@@ -98,26 +121,79 @@ jobs:
               "puzzle-automation/package.json",
               "puzzle-automation/cloudflare/wrangler.toml",
           ]
-          for item in required:
-              if not (destination / item).is_file():
-                  raise SystemExit(f"Extracted project is incomplete: {item}")
-          for item in destination.iterdir():
+
+          if destination.exists():
+              shutil.rmtree(destination)
+          destination.mkdir(parents=True)
+
+          with zipfile.ZipFile(archive) as z:
+              for info in z.infolist():
+                  name = info.filename
+                  path = PurePosixPath(name)
+                  if path.is_absolute() or ".." in path.parts or "\\" in name:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      raise SystemExit(f"Symbolic links are not allowed: {name}")
+              z.extractall(destination)
+
+          def has_project(folder):
+              return all((folder / item).is_file() for item in required)
+
+          if has_project(destination):
+              source_root = destination
+          else:
+              candidates = [p for p in destination.iterdir()
+                            if p.is_dir() and has_project(p)]
+              if len(candidates) != 1:
+                  raise SystemExit("Could not identify one unambiguous project root.")
+              source_root = candidates[0]
+
+          # Preserve the active PAT-enabled importer.
+          for item in source_root.iterdir():
+              if item.name == ".github" and item.is_dir():
+                  for child in item.iterdir():
+                      if child.name == "workflows" and child.is_dir():
+                          target_dir = Path(".github/workflows")
+                          target_dir.mkdir(parents=True, exist_ok=True)
+                          for wf in child.iterdir():
+                              if wf.name == "import-v4-source.yml":
+                                  print("Keeping the active PAT-enabled import workflow.")
+                                  continue
+                              target = target_dir / wf.name
+                              if wf.is_dir():
+                                  if target.exists() and not target.is_dir():
+                                      raise SystemExit(f"Cannot merge directory over file: {target}")
+                                  shutil.copytree(wf, target, dirs_exist_ok=True)
+                              else:
+                                  if target.exists() and target.is_dir():
+                                      raise SystemExit(f"Cannot merge file over directory: {target}")
+                                  shutil.copy2(wf, target)
+                      else:
+                          target = Path(".github") / child.name
+                          if child.is_dir():
+                              shutil.copytree(child, target, dirs_exist_ok=True)
+                          else:
+                              shutil.copy2(child, target)
+                  continue
+
               target = Path(item.name)
               if target.exists() and target.is_dir() and item.is_dir():
-                  import shutil
                   shutil.copytree(item, target, dirs_exist_ok=True)
               elif target.exists() and target.is_dir() != item.is_dir():
                   raise SystemExit(f"Cannot safely merge path with different type: {target}")
               elif item.is_dir():
-                  import shutil
                   shutil.copytree(item, target)
               else:
-                  import shutil
                   shutil.copy2(item, target)
-          import shutil
+
+          for item in required:
+              if not Path(item).is_file():
+                  raise SystemExit(f"Imported project file is missing: {item}")
+
           shutil.rmtree(destination)
           archive.unlink()
-          print("v4 source extracted into repository root; uploaded ZIP removed.")
+          print("v4 source extracted and merged successfully.")
+          print("Uploaded ZIP removed from the repository working tree.")
           PY
 
       - name: Commit imported source and workflows
@@ -136,12 +212,13 @@ jobs:
 
       - name: Show next steps
         if: success()
+        shell: bash
         run: |
           {
-            echo "## v4 source imported"
+            echo "## SOCIAL UPLOAD PRO v4 source imported"
             echo ""
-            echo "The v4 monorepo and workflow files are now at repository root."
+            echo "The Android source, Puzzle Automation project, and GitHub workflows are now at repository root."
             echo ""
-            echo "Next: add the required repository secrets, then manually run **Build SOCIAL UPLOAD PRO v4 (persistent v3 signing)**."
-            echo "Scheduled puzzle runs remain gated until repository variable ENABLE_DAILY_AUTOMATION is set to true."
+            echo "Next: verify repository secrets and manually run the Android v4 build workflow."
+            echo "Keep automatic publishing disabled until the dry-run videos have been reviewed."
           } >> "$GITHUB_STEP_SUMMARY"
